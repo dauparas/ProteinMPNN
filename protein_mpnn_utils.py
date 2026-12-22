@@ -763,34 +763,28 @@ class CA_ProteinFeatures(nn.Module):
             R [...,3,3]
             Q [...,4]
         """
-        # Simple Wikipedia version
-        # en.wikipedia.org/wiki/Rotation_matrix#Quaternion
-        # For other options see math.stackexchange.com/questions/2074316/calculating-rotation-axis-from-rotation-matrix
-        diag = torch.diagonal(R, dim1=-2, dim2=-1)
-        Rxx, Ryy, Rzz = diag.unbind(-1)
-        magnitudes = 0.5 * torch.sqrt(torch.abs(1 + torch.stack([
-              Rxx - Ryy - Rzz, 
-            - Rxx + Ryy - Rzz, 
-            - Rxx - Ryy + Rzz
-        ], -1)))
-        _R = lambda i,j: R[:,:,:,i,j]
-        signs = torch.sign(torch.stack([
-            _R(2,1) - _R(1,2),
-            _R(0,2) - _R(2,0),
-            _R(1,0) - _R(0,1)
-        ], -1))
-        xyz = signs * magnitudes
-        # The relu enforces a non-negative trace
-        w = torch.sqrt(F.relu(1 + diag.sum(-1, keepdim=True))) / 2.
-        Q = torch.cat((xyz, w), -1)
-        Q = F.normalize(Q, dim=-1)
-        return Q
+        r00, r11, r22 = R[..., 0, 0], R[..., 1, 1], R[..., 2, 2]
+        c = torch.stack((1+r00-r11-r22, 1-r00+r11-r22,
+                         1-r00-r11+r22, 1+r00+r11+r22), -1)
+        branch = c.argmax(-1)
+        rows = torch.stack((
+            torch.stack((c[...,0], R[...,0,1]+R[...,1,0], R[...,0,2]+R[...,2,0], R[...,2,1]-R[...,1,2]),-1),
+            torch.stack((R[...,0,1]+R[...,1,0], c[...,1], R[...,1,2]+R[...,2,1], R[...,0,2]-R[...,2,0]),-1),
+            torch.stack((R[...,0,2]+R[...,2,0], R[...,1,2]+R[...,2,1], c[...,2], R[...,1,0]-R[...,0,1]),-1),
+            torch.stack((R[...,2,1]-R[...,1,2], R[...,0,2]-R[...,2,0], R[...,1,0]-R[...,0,1], c[...,3]),-1),
+        ),-2)
+        q = rows.gather(-2, branch[...,None,None].expand(*branch.shape,1,4)).squeeze(-2)
+        denom = 2 * torch.sqrt(c.gather(-1,branch[...,None]).clamp_min(1e-12))
+        q = F.normalize(q / denom, dim=-1)
+        return torch.where(q[...,3:] < 0, -q, q)
 
-    def _orientations_coarse(self, X, E_idx, eps=1e-6):
+    def _orientations_coarse(self, X, E_idx, mask, residue_idx, chain_labels, eps=1e-6):
         dX = X[:,1:,:] - X[:,:-1,:]
         dX_norm = torch.norm(dX,dim=-1)
-        dX_mask = (3.6<dX_norm) & (dX_norm<4.0) #exclude CA-CA jumps
-        dX = dX*dX_mask[:,:,None]
+        dX_mask = ((3.6<dX_norm) & (dX_norm<4.0) & mask[:,1:].bool() & mask[:,:-1].bool()
+                   & (chain_labels[:,1:] == chain_labels[:,:-1])
+                   & (residue_idx[:,1:] == residue_idx[:,:-1] + 1))
+        dX = torch.where(dX_mask[:,:,None], dX, torch.zeros_like(dX))
         U = F.normalize(dX, dim=-1)
         u_2 = U[:,:-2,:]
         u_1 = U[:,1:-1,:]
@@ -812,10 +806,17 @@ class CA_ProteinFeatures(nn.Module):
         AD_features = F.pad(AD_features, (0,0,1,2), 'constant', 0)
 
         # Build relative orientations
-        o_1 = F.normalize(u_2 - u_1, dim=-1)
-        O = torch.stack((o_1, n_2, torch.cross(o_1, n_2)), 2)
-        O = O.view(list(O.shape[:2]) + [9])
-        O = F.pad(O, (0,0,1,2), 'constant', 0)
+        prev_u, next_u = U[:,:-1,:], U[:,1:,:]
+        normal = torch.cross(prev_u, next_u, dim=-1)
+        bisector = prev_u - next_u
+        valid_frame = (dX_mask[:,:-1] & dX_mask[:,1:]
+                       & (torch.norm(normal, dim=-1) > eps)
+                       & (torch.norm(bisector, dim=-1) > eps))
+        normal = F.normalize(normal, dim=-1)
+        bisector = F.normalize(bisector, dim=-1)
+        O = torch.stack((bisector, normal, torch.cross(bisector, normal, dim=-1)), 2)
+        O = F.pad(O.flatten(-2), (0,0,1,1), 'constant', 0)[:, :X.shape[1]]
+        valid_frame = F.pad(valid_frame, (1,1), 'constant', False)[:, :X.shape[1]]
         O_neighbors = gather_nodes(O, E_idx)
         X_neighbors = gather_nodes(X, E_idx)
         
@@ -826,9 +827,15 @@ class CA_ProteinFeatures(nn.Module):
         # Rotate into local reference frames
         dX = X_neighbors - X.unsqueeze(-2)
         dU = torch.matmul(O.unsqueeze(2), dX.unsqueeze(-1)).squeeze(-1)
-        dU = F.normalize(dU, dim=-1)
-        R = torch.matmul(O.unsqueeze(2).transpose(-1,-2), O_neighbors)
+        neighbor_mask = gather_nodes(mask.unsqueeze(-1), E_idx).squeeze(-1).bool()
+        neighbor_frame = gather_nodes(valid_frame.unsqueeze(-1), E_idx).squeeze(-1).bool()
+        row_idx = torch.arange(X.shape[1], device=X.device).view(1,-1,1)
+        valid_dir = (valid_frame.unsqueeze(-1) & neighbor_mask & (E_idx != row_idx)
+                     & (torch.norm(dX, dim=-1) > eps))
+        dU = torch.where(valid_dir.unsqueeze(-1), F.normalize(dU, dim=-1), torch.zeros_like(dU))
+        R = torch.matmul(O.unsqueeze(2), O_neighbors.transpose(-1,-2))
         Q = self._quaternions(R)
+        Q = torch.where((valid_frame.unsqueeze(-1) & neighbor_frame).unsqueeze(-1), Q, torch.zeros_like(Q))
 
         # Orientation features
         O_features = torch.cat((dU,Q), dim=-1)
@@ -872,29 +879,36 @@ class CA_ProteinFeatures(nn.Module):
         if self.augment_eps > 0:
             Ca = Ca + self.augment_eps * torch.randn_like(Ca)
 
+        valid = mask.bool()
+        Ca = torch.where(valid.unsqueeze(-1), Ca, torch.zeros_like(Ca))
         D_neighbors, E_idx, mask_neighbors = self._dist(Ca, mask)
 
-        Ca_0 = torch.zeros(Ca.shape, device=Ca.device)
-        Ca_2 = torch.zeros(Ca.shape, device=Ca.device)
-        Ca_0[:,1:,:] = Ca[:,:-1,:]
+        link = (valid[:,:-1] & valid[:,1:] & (chain_labels[:,:-1] == chain_labels[:,1:])
+                & (residue_idx[:,1:] == residue_idx[:,:-1] + 1))
+        prev_valid = F.pad(link, (1,0), value=False)
+        next_valid = F.pad(link, (0,1), value=False)
+        Ca_0 = F.pad(Ca[:,:-1,:], (0,0,1,0))
         Ca_1 = Ca
-        Ca_2[:,:-1,:] = Ca[:,1:,:]
+        Ca_2 = F.pad(Ca[:,1:,:], (0,0,0,1))
+        Ca_0 = torch.where(prev_valid.unsqueeze(-1), Ca_0, torch.zeros_like(Ca_0))
+        Ca_2 = torch.where(next_valid.unsqueeze(-1), Ca_2, torch.zeros_like(Ca_2))
 
-        V, O_features = self._orientations_coarse(Ca, E_idx)
+        V, O_features = self._orientations_coarse(Ca, E_idx, mask, residue_idx, chain_labels)
         
-        RBF_all = []
-        RBF_all.append(self._rbf(D_neighbors)) #Ca_1-Ca_1
-        RBF_all.append(self._get_rbf(Ca_0, Ca_0, E_idx)) 
-        RBF_all.append(self._get_rbf(Ca_2, Ca_2, E_idx))
+        def masked_rbf(A, B, valid_a, valid_b):
+            other_valid = gather_nodes(valid_b.unsqueeze(-1), E_idx).squeeze(-1).bool()
+            eligible = valid_a.unsqueeze(-1) & other_valid
+            return self._get_rbf(A, B, E_idx) * eligible.unsqueeze(-1)
 
-        RBF_all.append(self._get_rbf(Ca_0, Ca_1, E_idx))
-        RBF_all.append(self._get_rbf(Ca_0, Ca_2, E_idx))
-
-        RBF_all.append(self._get_rbf(Ca_1, Ca_0, E_idx))
-        RBF_all.append(self._get_rbf(Ca_1, Ca_2, E_idx))
-
-        RBF_all.append(self._get_rbf(Ca_2, Ca_0, E_idx))
-        RBF_all.append(self._get_rbf(Ca_2, Ca_1, E_idx))
+        RBF_all = [self._rbf(D_neighbors) * mask_neighbors]
+        RBF_all.append(masked_rbf(Ca_0, Ca_0, prev_valid, prev_valid))
+        RBF_all.append(masked_rbf(Ca_2, Ca_2, next_valid, next_valid))
+        RBF_all.append(masked_rbf(Ca_0, Ca_1, prev_valid, valid))
+        RBF_all.append(masked_rbf(Ca_0, Ca_2, prev_valid, next_valid))
+        RBF_all.append(masked_rbf(Ca_1, Ca_0, valid, prev_valid))
+        RBF_all.append(masked_rbf(Ca_1, Ca_2, valid, next_valid))
+        RBF_all.append(masked_rbf(Ca_2, Ca_0, next_valid, prev_valid))
+        RBF_all.append(masked_rbf(Ca_2, Ca_1, next_valid, valid))
 
 
         RBF_all = torch.cat(tuple(RBF_all), dim=-1)
