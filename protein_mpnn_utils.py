@@ -1168,6 +1168,11 @@ class ProteinMPNN(nn.Module):
                     pssm_coef_gathered = torch.gather(pssm_coef, 1, t[:,None])[:,0]
                     pssm_bias_gathered = torch.gather(pssm_bias, 1, t[:,None,None].repeat(1,1,pssm_bias.shape[-1]))[:,0]
                     probs = (1-pssm_multi*pssm_coef_gathered[:,None])*probs + pssm_multi*pssm_coef_gathered[:,None]*pssm_bias_gathered
+                    probs = probs * (1.0 - constant[None,:])
+                    total = torch.sum(probs, dim=-1, keepdim=True)
+                    if torch.any(total <= 0):
+                        raise ValueError("PSSM assigns no probability to allowed amino acids")
+                    probs = probs / total
                 if pssm_log_odds_flag:
                     pssm_log_odds_mask_gathered = torch.gather(pssm_log_odds_mask, 1, t[:,None, None].repeat(1,1,pssm_log_odds_mask.shape[-1]))[:,0] #[B, 21]
                     probs_masked = probs*pssm_log_odds_mask_gathered
@@ -1270,6 +1275,11 @@ class ProteinMPNN(nn.Module):
                     pssm_coef_gathered = pssm_coef[:,t]
                     pssm_bias_gathered = pssm_bias[:,t]
                     probs = (1-pssm_multi*pssm_coef_gathered[:,None])*probs + pssm_multi*pssm_coef_gathered[:,None]*pssm_bias_gathered
+                    probs = probs * (1.0 - constant[None,:])
+                    total = torch.sum(probs, dim=-1, keepdim=True)
+                    if torch.any(total <= 0):
+                        raise ValueError("PSSM assigns no probability to allowed amino acids")
+                    probs = probs / total
                 if pssm_log_odds_flag:
                     pssm_log_odds_mask_gathered = pssm_log_odds_mask[:,t]
                     probs_masked = probs*pssm_log_odds_mask_gathered
