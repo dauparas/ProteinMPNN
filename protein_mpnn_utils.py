@@ -1016,6 +1016,12 @@ class ProteinFeatures(nn.Module):
 
 
 
+def _fixed_first_order(design_mask, randn):
+    random_order = torch.argsort(torch.abs(randn), dim=-1, stable=True)
+    groups = torch.gather(design_mask, 1, random_order)
+    return torch.gather(random_order, 1, torch.argsort(groups, dim=-1, stable=True))
+
+
 class ProteinMPNN(nn.Module):
     def __init__(self, num_letters, node_features, edge_features,
         hidden_dim, num_encoder_layers=3, num_decoder_layers=3,
@@ -1079,7 +1085,7 @@ class ProteinMPNN(nn.Module):
 
         chain_M = chain_M*mask #update chain_M to include missing regions
         if not use_input_decoding_order:
-            decoding_order = torch.argsort((chain_M+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
+            decoding_order = _fixed_first_order(chain_M, randn)
         mask_size = E_idx.shape[1]
         permutation_matrix_reverse = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
         order_mask_backward = torch.einsum('ij, biq, bjp->bqp',(1-torch.triu(torch.ones(mask_size,mask_size, device=device))), permutation_matrix_reverse, permutation_matrix_reverse)
@@ -1116,7 +1122,7 @@ class ProteinMPNN(nn.Module):
 
         # Decoder uses masked self-attention
         chain_mask = chain_mask*chain_M_pos*mask #update chain_M to include missing regions
-        decoding_order = torch.argsort((chain_mask+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
+        decoding_order = _fixed_first_order(chain_mask, randn)
         mask_size = E_idx.shape[1]
         permutation_matrix_reverse = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
         order_mask_backward = torch.einsum('ij, biq, bjp->bqp',(1-torch.triu(torch.ones(mask_size,mask_size, device=device))), permutation_matrix_reverse, permutation_matrix_reverse)
