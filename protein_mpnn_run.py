@@ -250,6 +250,12 @@ def main(args):
                     global_native_score_list = []
                     if fc > 0:
                         input_seq_length = len(fasta_seqs[fc-1])
+                        expected_length = int(chain_M[0].sum().item())
+                        if input_seq_length != expected_length:
+                            raise ValueError(
+                                f"FASTA sequence {fc} has length {input_seq_length}, "
+                                f"expected {expected_length} residues for the designed chains"
+                            )
                         S_input = torch.tensor([alphabet_dict[AA] for AA in fasta_seqs[fc-1]], device=device)[None,:].repeat(X.shape[0], 1)
                         S[:,:input_seq_length] = S_input #assumes that S and S_input are alphabetically sorted for masked_chains
                     for j in range(NUM_BATCHES):
