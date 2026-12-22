@@ -1327,7 +1327,11 @@ class ProteinMPNN(nn.Module):
             else:
                 order_mask = torch.zeros(chain_M.shape[1], device=device).float()
                 order_mask[idx] = 1.
-            decoding_order = torch.argsort((order_mask[None,]+0.0001)*(torch.abs(randn))) #[numbers will be smaller for places where chain_M = 0.0 and higher for places where chain_M = 1.0]
+            random_order = torch.argsort(torch.abs(randn), dim=-1, stable=True)
+            categories = order_mask[None, :].expand_as(random_order)
+            categories = torch.gather(categories, -1, random_order)
+            category_order = torch.argsort(categories, dim=-1, stable=True)
+            decoding_order = torch.gather(random_order, -1, category_order)
             mask_size = E_idx.shape[1]
             permutation_matrix_reverse = torch.nn.functional.one_hot(decoding_order, num_classes=mask_size).float()
             order_mask_backward = torch.einsum('ij, biq, bjp->bqp',(1-torch.triu(torch.ones(mask_size,mask_size, device=device))), permutation_matrix_reverse, permutation_matrix_reverse)
