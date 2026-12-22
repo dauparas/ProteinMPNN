@@ -57,7 +57,9 @@ def main(args):
     checkpoint_path = model_folder_path + f'{args.model_name}.pt'
     folder_for_outputs = args.out_folder
     
-    NUM_BATCHES = args.num_seq_per_target//args.batch_size
+    if args.num_seq_per_target < 1 or args.batch_size < 1:
+        raise ValueError("num_seq_per_target and batch_size must be positive")
+    NUM_BATCHES = (args.num_seq_per_target + args.batch_size - 1)//args.batch_size
     BATCH_COPIES = args.batch_size
     temperatures = [float(item) for item in args.sampling_temp.split()]
     omit_AAs_list = args.omit_AAs
@@ -258,10 +260,10 @@ def main(args):
                         mask_for_loss = mask*chain_M*chain_M_pos
                         scores = _scores(S, log_probs, mask_for_loss)
                         native_score = scores.cpu().data.numpy()
-                        native_score_list.append(native_score)
+                        native_score_list.append(native_score[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
                         global_scores = _scores(S, log_probs, mask)
                         global_native_score = global_scores.cpu().data.numpy()
-                        global_native_score_list.append(global_native_score)
+                        global_native_score_list.append(global_native_score[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
                     native_score = np.concatenate(native_score_list, 0)
                     global_native_score = np.concatenate(global_native_score_list, 0)
                     ns_mean = native_score.mean()
@@ -290,7 +292,7 @@ def main(args):
                 for j in range(NUM_BATCHES):
                     randn_1 = torch.randn(chain_M.shape, device=X.device)
                     log_conditional_probs = model.conditional_probs(X, S, mask, chain_M*chain_M_pos, residue_idx, chain_encoding_all, randn_1, args.conditional_probs_only_backbone)
-                    log_conditional_probs_list.append(log_conditional_probs.cpu().numpy())
+                    log_conditional_probs_list.append(log_conditional_probs.cpu().numpy()[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
                 concat_log_p = np.concatenate(log_conditional_probs_list, 0) #[B, L, 21]
                 mask_out = (chain_M*chain_M_pos*mask)[0,].cpu().numpy()
                 np.savez(conditional_probs_only_file, log_p=concat_log_p, S=S[0,].cpu().numpy(), mask=mask[0,].cpu().numpy(), design_mask=mask_out)
@@ -301,7 +303,7 @@ def main(args):
                 log_unconditional_probs_list = []
                 for j in range(NUM_BATCHES):
                     log_unconditional_probs = model.unconditional_probs(X, mask, residue_idx, chain_encoding_all)
-                    log_unconditional_probs_list.append(log_unconditional_probs.cpu().numpy())
+                    log_unconditional_probs_list.append(log_unconditional_probs.cpu().numpy()[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
                 concat_log_p = np.concatenate(log_unconditional_probs_list, 0) #[B, L, 21]
                 mask_out = (chain_M*chain_M_pos*mask)[0,].cpu().numpy()
                 np.savez(unconditional_probs_only_file, log_p=concat_log_p, S=S[0,].cpu().numpy(), mask=mask[0,].cpu().numpy(), design_mask=mask_out)
@@ -339,10 +341,10 @@ def main(args):
                             global_scores = _scores(S_sample, log_probs, mask) #score the whole structure-sequence
                             global_scores = global_scores.cpu().data.numpy()
                             
-                            all_probs_list.append(sample_dict["probs"].cpu().data.numpy())
-                            all_log_probs_list.append(log_probs.cpu().data.numpy())
-                            S_sample_list.append(S_sample.cpu().data.numpy())
-                            for b_ix in range(BATCH_COPIES):
+                            all_probs_list.append(sample_dict["probs"].cpu().data.numpy()[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
+                            all_log_probs_list.append(log_probs.cpu().data.numpy()[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
+                            S_sample_list.append(S_sample.cpu().data.numpy()[:min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)])
+                            for b_ix in range(min(BATCH_COPIES, args.num_seq_per_target - j*BATCH_COPIES)):
                                 masked_chain_length_list = masked_chain_length_list_list[b_ix]
                                 masked_list = masked_list_list[b_ix]
                                 seq_recovery_rate = torch.sum(torch.sum(torch.nn.functional.one_hot(S[b_ix], 21)*torch.nn.functional.one_hot(S_sample[b_ix], 21),axis=-1)*mask_for_loss[b_ix])/torch.sum(mask_for_loss[b_ix])
@@ -407,10 +409,10 @@ def main(args):
                     all_probs_concat = np.concatenate(all_probs_list)
                     all_log_probs_concat = np.concatenate(all_log_probs_list)
                     S_sample_concat = np.concatenate(S_sample_list)
-                    np.savez(probs_file, probs=np.array(all_probs_concat, np.float32), log_probs=np.array(all_log_probs_concat, np.float32), S=np.array(S_sample_concat, np.int32), mask=mask_for_loss.cpu().data.numpy(), chain_order=chain_list_list)
+                    np.savez(probs_file, probs=np.array(all_probs_concat, np.float32), log_probs=np.array(all_log_probs_concat, np.float32), S=np.array(S_sample_concat, np.int32), mask=mask_for_loss.cpu().data.numpy()[:min(BATCH_COPIES, args.num_seq_per_target)], chain_order=chain_list_list[:min(BATCH_COPIES, args.num_seq_per_target)])
                 t1 = time.time()
                 dt = round(float(t1-t0), 4)
-                num_seqs = len(temperatures)*NUM_BATCHES*BATCH_COPIES
+                num_seqs = len(temperatures)*args.num_seq_per_target
                 total_length = X.shape[1]
                 if print_all:
                     print(f'{num_seqs} sequences of length {total_length} generated in {dt} seconds')
