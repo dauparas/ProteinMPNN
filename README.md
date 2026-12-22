@@ -77,7 +77,7 @@ These are provided `examples/`:
 * `submit_example_8.sh` - add amino acid bias
 * `submit_example_pssm.sh` - use PSSM bias when designing sequences
 -----------------------------------------------------------------------------------------------------
-Output example:
+Historical output example (current native headers also include `native_score_n=1`):
 ```
 >3HTN, score=1.1705, global_score=1.2045, fixed_chains=['B'], designed_chains=['A', 'C'], model_name=v_48_020, git_hash=015ff820b9b5741ead6ba6795258f35a9c15e94b, seed=37
 NMYSYKKIGNKYIVSINNHTEIVKALNAFCKEKGILSGSINGIGAIGELTLRFFNPKTKAYDDKTFREQMEISNLTGNISSMNEQVYLHLHITVGRSDYSALAGHLLSAIQNGAGEFVVEDYSERISRTYNPDLGLNIYDFER/NMYSYKKIGNKYIVSINNHTEIVKALNAFCKEKGILSGSINGIGAIGELTLRFFNPKTKAYDDKTFREQMEISNLTGNISSMNEQVYLHLHITVGRSDYSALAGHLLSAIQNGAGEFVVEDYSERISRTYNPDLGLNIYDFER
@@ -88,6 +88,7 @@ NMYKYKKIGNKYIVSINNHTEIVKAIKEFCKEKNIKSGTINGIGQVGKVTLRFYNPETKEYTEKTFNDNFEISNLTGFIS
 ```
 * `score` - average over residues that were designed negative log probability of sampled amino acids
 * `global score` - average over all residues in all chains negative log probability of sampled/fixed amino acids
+* `native_score_n=1` - in the native input header, `score` and `global_score` each use one seed-defined random decoding order, independently of generation batch size and sampling RNG. The same seed can give different orders on different devices. This does not change `--score_only` sampling.
 * `fixed_chains` - chains that were not designed (fixed)
 * `designed_chains` - chains that were redesigned
 * `model_name/CA_model_name` - model name that was used to generate results, e.g. `v_48_020`

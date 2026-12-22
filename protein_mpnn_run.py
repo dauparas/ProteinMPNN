@@ -306,13 +306,20 @@ def main(args):
                 mask_out = (chain_M*chain_M_pos*mask)[0,].cpu().numpy()
                 np.savez(unconditional_probs_only_file, log_p=concat_log_p, S=S[0,].cpu().numpy(), mask=mask[0,].cpu().numpy(), design_mask=mask_out)
             else:
-                randn_1 = torch.randn(chain_M.shape, device=X.device)
-                log_probs = model(X, S, mask, chain_M*chain_M_pos, residue_idx, chain_encoding_all, randn_1)
-                mask_for_loss = mask*chain_M*chain_M_pos
-                scores = _scores(S, log_probs, mask_for_loss) #score only the redesigned part
-                native_score = scores.cpu().data.numpy()
-                global_scores = _scores(S, log_probs, mask) #score the whole structure-sequence
-                global_native_score = global_scores.cpu().data.numpy()
+                # Report one seed-defined native order per target. Keep this
+                # measurement independent of design-sampling random draws.
+                with torch.random.fork_rng(devices=[X.device] if X.is_cuda else []):
+                    torch.random.default_generator.manual_seed(seed)
+                    if X.is_cuda:
+                        with torch.cuda.device(X.device):
+                            torch.cuda.manual_seed(seed)
+                    randn_1 = torch.randn(chain_M[:1].shape, device=X.device)
+                    log_probs = model(X[:1], S[:1], mask[:1], (chain_M*chain_M_pos)[:1], residue_idx[:1], chain_encoding_all[:1], randn_1)
+                    mask_for_loss = (mask*chain_M*chain_M_pos)[:1]
+                    scores = _scores(S[:1], log_probs, mask_for_loss) #score only the redesigned part
+                    native_score = scores.cpu().data.numpy()
+                    global_scores = _scores(S[:1], log_probs, mask[:1]) #score the whole structure-sequence
+                    global_native_score = global_scores.cpu().data.numpy()
                 # Generate some sequences
                 ali_file = base_folder + '/seqs/' + batch_clones[0]['name'] + '.fa'
                 score_file = base_folder + '/scores/' + batch_clones[0]['name'] + '.npz'
@@ -381,7 +388,7 @@ def main(args):
                                         print_model_name = 'CA_model_name'
                                     else:
                                         print_model_name = 'model_name'
-                                    f.write('>{}, score={}, global_score={}, fixed_chains={}, designed_chains={}, {}={}, git_hash={}, seed={}\n{}\n'.format(name_, native_score_print, global_native_score_print, print_visible_chains, print_masked_chains, print_model_name, args.model_name, commit_str, seed, native_seq)) #write the native sequence
+                                    f.write('>{}, score={}, global_score={}, fixed_chains={}, designed_chains={}, {}={}, git_hash={}, seed={}, native_score_n=1\n{}\n'.format(name_, native_score_print, global_native_score_print, print_visible_chains, print_masked_chains, print_model_name, args.model_name, commit_str, seed, native_seq)) #write the native sequence
                                 start = 0
                                 end = 0
                                 list_of_AAs = []
