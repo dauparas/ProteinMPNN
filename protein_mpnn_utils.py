@@ -1135,7 +1135,14 @@ class ProteinMPNN(nn.Module):
         constant_bias = torch.tensor(bias_AAs_np, device=device)
         #chain_mask_combined = chain_mask*chain_M_pos 
         omit_AA_mask_flag = omit_AA_mask != None
-
+        if pssm_log_odds_flag:
+            log_constraint_weights = torch.log(pssm_log_odds_mask)
+            if omit_AA_mask_flag:
+                log_constraint_weights = log_constraint_weights + torch.log(1.0-omit_AA_mask)
+            feasible_by_position = (torch.isfinite(log_constraint_weights) & (constant[None,None,:] == 0)).any(dim=-1)
+            if ((chain_mask > 0) & ~feasible_by_position).any():
+                raise ValueError("PSSM threshold and omissions leave no finite probability mass at a designed position")
+            invalid_distribution = torch.zeros((), dtype=torch.bool, device=device)
 
         h_EX_encoder = cat_neighbors_nodes(torch.zeros_like(h_S), h_E, E_idx)
         h_EXV_encoder = cat_neighbors_nodes(h_V, h_EX_encoder, E_idx)
@@ -1163,20 +1170,38 @@ class ProteinMPNN(nn.Module):
                 # Sampling step
                 h_V_t = torch.gather(h_V_stack[-1], 1, t[:,None,None].repeat(1,1,h_V_stack[-1].shape[-1]))[:,0]
                 logits = self.W_out(h_V_t) / temperature
-                probs = F.softmax(logits-constant[None,:]*1e8+constant_bias[None,:]/temperature+bias_by_res_gathered/temperature, dim=-1)
-                if pssm_bias_flag:
-                    pssm_coef_gathered = torch.gather(pssm_coef, 1, t[:,None])[:,0]
-                    pssm_bias_gathered = torch.gather(pssm_bias, 1, t[:,None,None].repeat(1,1,pssm_bias.shape[-1]))[:,0]
-                    probs = (1-pssm_multi*pssm_coef_gathered[:,None])*probs + pssm_multi*pssm_coef_gathered[:,None]*pssm_bias_gathered
+                sampling_logits = logits-constant[None,:]*1e8+constant_bias[None,:]/temperature+bias_by_res_gathered/temperature
                 if pssm_log_odds_flag:
-                    pssm_log_odds_mask_gathered = torch.gather(pssm_log_odds_mask, 1, t[:,None, None].repeat(1,1,pssm_log_odds_mask.shape[-1]))[:,0] #[B, 21]
-                    probs_masked = probs*pssm_log_odds_mask_gathered
-                    probs_masked += probs * 0.001
-                    probs = probs_masked/torch.sum(probs_masked, dim=-1, keepdim=True) #[B, 21]
-                if omit_AA_mask_flag:
-                    omit_AA_mask_gathered = torch.gather(omit_AA_mask, 1, t[:,None, None].repeat(1,1,omit_AA_mask.shape[-1]))[:,0] #[B, 21]
-                    probs_masked = probs*(1.0-omit_AA_mask_gathered)
-                    probs = probs_masked/torch.sum(probs_masked, dim=-1, keepdim=True) #[B, 21]
+                    log_probs = sampling_logits
+                    if pssm_bias_flag:
+                        pssm_coef_gathered = torch.gather(pssm_coef, 1, t[:,None])[:,0]
+                        pssm_bias_gathered = torch.gather(pssm_bias, 1, t[:,None,None].repeat(1,1,pssm_bias.shape[-1]))[:,0]
+                        log_probs = F.log_softmax(sampling_logits, dim=-1)
+                        alpha = pssm_multi*pssm_coef_gathered[:,None]
+                        log_probs = torch.logaddexp(torch.log1p(-alpha)+log_probs,
+                                                    torch.log(alpha)+torch.log(pssm_bias_gathered))
+                    log_weight = torch.gather(log_constraint_weights, 1, t[:,None,None].repeat(1,1,log_constraint_weights.shape[-1]))[:,0]
+                    log_weight = log_weight.masked_fill(constant[None,:] != 0, -torch.inf)
+                    masked_logs = log_probs + log_weight
+                    strict_probs = F.softmax(masked_logs, dim=-1)
+                    usable = torch.isfinite(strict_probs).all(dim=-1, keepdim=True)
+                    active = chain_mask_gathered > 0
+                    invalid_distribution |= (active & ~usable).any()
+                    # Fixed/missing rows are replaced by S_true below. Use one
+                    # finite draw there and for dynamically invalid active rows.
+                    native = torch.gather(S_true, 1, t[:,None])
+                    native_probs = F.one_hot(native[:,0], num_classes=21).to(strict_probs.dtype)
+                    probs = torch.where(active & usable, strict_probs, native_probs)
+                else:
+                    probs = F.softmax(sampling_logits, dim=-1)
+                    if pssm_bias_flag:
+                        pssm_coef_gathered = torch.gather(pssm_coef, 1, t[:,None])[:,0]
+                        pssm_bias_gathered = torch.gather(pssm_bias, 1, t[:,None,None].repeat(1,1,pssm_bias.shape[-1]))[:,0]
+                        probs = (1-pssm_multi*pssm_coef_gathered[:,None])*probs + pssm_multi*pssm_coef_gathered[:,None]*pssm_bias_gathered
+                    if omit_AA_mask_flag:
+                        omit_AA_mask_gathered = torch.gather(omit_AA_mask, 1, t[:,None, None].repeat(1,1,omit_AA_mask.shape[-1]))[:,0] #[B, 21]
+                        probs_masked = probs*(1.0-omit_AA_mask_gathered)
+                        probs = probs_masked/torch.sum(probs_masked, dim=-1, keepdim=True) #[B, 21]
                 S_t = torch.multinomial(probs, 1)
                 all_probs.scatter_(1, t[:,None,None].repeat(1,1,21), (chain_mask_gathered[:,:,None,]*probs[:,None,:]).float())
             S_true_gathered = torch.gather(S_true, 1, t[:,None])
@@ -1184,6 +1209,8 @@ class ProteinMPNN(nn.Module):
             temp1 = self.W_s(S_t)
             h_S.scatter_(1, t[:,None,None].repeat(1,1,temp1.shape[-1]), temp1)
             S.scatter_(1, t[:,None], S_t)
+        if pssm_log_odds_flag and invalid_distribution:
+            raise ValueError("PSSM threshold and omissions leave no finite probability mass at a designed position")
         output_dict = {"S": S, "probs": all_probs, "decoding_order": decoding_order}
         return output_dict
 
